@@ -5,6 +5,7 @@ import EtaList from './components/EtaList'
 import MtrPanel from './components/MtrPanel'
 import GmbPanel from './components/GmbPanel'
 import LrPanel from './components/LrPanel'
+import PlannerPanel from './components/PlannerPanel'
 import type { GmbTarget } from './components/GmbPanel'
 import type { LrTarget } from './components/LrPanel'
 import LiveClock from './components/LiveClock'
@@ -48,7 +49,7 @@ import {
 } from './lib/api'
 import type { BusStop, EtaItem, Lang, NearbyStop } from './types'
 
-type Tab = 'bus' | 'gmb' | 'mtr' | 'lr'
+type Tab = 'plan' | 'bus' | 'gmb' | 'mtr' | 'lr'
 type BusMode = 'route' | 'nearby' | 'search' | 'favorites'
 
 export default function App() {
@@ -1033,6 +1034,7 @@ export default function App() {
           <div className="ml-6 hidden rounded-2xl bg-stone-100/90 p-1 md:flex">
             {(
               [
+                ['plan', lang === 'tc' ? '去邊度' : 'Plan', IconRoute],
                 ['bus', lang === 'tc' ? '巴士' : 'Bus', IconBus],
                 ['gmb', lang === 'tc' ? '小巴' : 'Minibus', IconMinibus],
                 ['mtr', lang === 'tc' ? '港鐵' : 'MTR', IconTrain],
@@ -1094,6 +1096,7 @@ export default function App() {
         <div className="flex gap-1 px-3 pb-2 md:hidden">
           {(
             [
+              ['plan', lang === 'tc' ? '去邊度' : 'Plan', IconRoute],
               ['bus', lang === 'tc' ? '巴士' : 'Bus', IconBus],
               ['gmb', lang === 'tc' ? '小巴' : 'Minibus', IconMinibus],
               ['mtr', lang === 'tc' ? '港鐵' : 'MTR', IconTrain],
@@ -1124,7 +1127,22 @@ export default function App() {
             : ''
         }`}
       >
-        {tab === 'lr' ? (
+        {tab === 'plan' ? (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <PlannerPanel
+              lang={lang}
+              allKmbStops={allKmbStops}
+              kmbStopMap={kmbStopMap}
+              stopsLoading={stopsLoading}
+              lat={lat}
+              lng={lng}
+              geoLoading={geoLoading}
+              geoError={geoError}
+              requestGeo={requestGeo}
+              showToast={showToast}
+            />
+          </div>
+        ) : tab === 'lr' ? (
           <LrPanel
             lang={lang}
             favLr={favLr}
