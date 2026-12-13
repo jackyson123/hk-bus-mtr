@@ -27,49 +27,190 @@ const MAX_BACKTRACK_M = 200
 const progressOk = (fromDist: number, toDist: number) =>
   fromDist < 1000 || toDist <= fromDist + MAX_BACKTRACK_M
 
+/** 通宵 N 線只喺凌晨行（約 00:30–05:30），日間唔好建議用家等 N 線 */
+const isNightRoute = (route: string) => /^N\d/.test(route)
+const nightServiceNow = () => {
+  const hour = Number(
+    new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hour12: false, timeZone: 'Asia/Hong_Kong' }).format(new Date())
+  )
+  return hour < 6
+}
+const routeUsableNow = (route: string) => !isNightRoute(route) || nightServiceNow()
+
 export interface GeoPlace {
+  /** 主名稱，例如「香港科學館」「上環」 */
   name: string
+  /** 區分資訊，例如「尖沙咀東 · 油尖旺區 · 九龍」 */
+  detail?: string
   lat: number
   lng: number
 }
 
-/** Nominatim 地理編碼，限定香港範圍，繁中結果優先 */
-export async function geocodePlace(query: string): Promise<GeoPlace[]> {
-  const q = query.trim()
-  if (!q) return []
+/**
+ * 知名地標別名：用家打簡稱多數指呢啲地方。
+ * 例如「科學館」淨搜只會出中文大學馬料水嗰座，要加搜「香港科學館」
+ * （尖沙咀）並排頭位；原搜尋結果保留喺後面俾用家揀。
+ */
+const LANDMARK_ALIASES: Record<string, string> = {
+  科學館: '香港科學館',
+  太空館: '香港太空館',
+  歷史博物館: '香港歷史博物館',
+  藝術館: '香港藝術館',
+  文化中心: '香港文化中心',
+}
+
+interface GeoCandidate extends GeoPlace {
+  score: number
+}
+
+/** 唔適合做目的地嘅結果類型（例如大埔有個海灣都叫「上環」） */
+const GEO_EXCLUDED_TYPES = new Set(['bay', 'water', 'strait', 'coastline'])
+
+const GEO_TYPE_BONUS: Record<string, number> = {
+  museum: 25,
+  attraction: 25,
+  theme_park: 25,
+  zoo: 20,
+  aquarium: 20,
+  station: 18,
+  town: 16,
+  city: 16,
+  suburb: 15,
+  neighbourhood: 12,
+  quarter: 12,
+  mall: 15,
+  department_store: 12,
+  university: 8,
+  school: 6,
+  hospital: 8,
+  aerodrome: 18,
+  bus_stop: -30,
+  tram_stop: -30,
+  stop: -25,
+}
+
+const normalizePlaceName = (s: string) => s.replace(/[\s,，·・]/g, '').toLowerCase()
+
+/** Photon 名稱係中英並列（「上環 Sheung Wan」），中文名只取中文部分 */
+const cleanBilingual = (s?: string): string => {
+  if (!s) return ''
+  const m = s.match(/^[\u3400-\u9fff\uf900-\ufaff0-9（）()\-]+/)
+  return m ? m[0] : s
+}
+
+function scoreCandidate(
+  primary: string,
+  query: string,
+  type: string,
+  importance: number,
+  aliasBoost: boolean
+): number {
+  let score = importance * 60 + (GEO_TYPE_BONUS[type] ?? 0)
+  const p = normalizePlaceName(primary)
+  const q = normalizePlaceName(query)
+  if (p === q) score += aliasBoost ? 70 : 40
+  else if (p.startsWith(q)) score += 15
+  else if (p.includes(q)) score += 8
+  if (aliasBoost) score += 20
+  return score
+}
+
+/** 去重：同名又喺 800 米內視為同一地點（地區／車站／巴士站重複），保留高分嗰個並合併區分資訊 */
+function rankGeoCandidates(candidates: GeoCandidate[]): GeoPlace[] {
+  const sorted = [...candidates].sort((a, b) => b.score - a.score)
+  const kept: GeoCandidate[] = []
+  for (const c of sorted) {
+    const dup = kept.find((k) => {
+      const a = normalizePlaceName(k.name)
+      const b = normalizePlaceName(c.name)
+      const dist = haversine(k.lat, k.lng, c.lat, c.lng)
+      // 同名 800 米內、或一名係另一名開頭又喺 300 米內（科學館／科學館東座、上環／上環市政大廈）
+      return (a === b && dist <= 800) || ((a.startsWith(b) || b.startsWith(a)) && dist <= 300)
+    })
+    if (dup) {
+      // 只合併行政區／區域資訊，唔好將唔同小區名溝埋一齊
+      const parts = new Set((dup.detail || '').split(' · ').filter(Boolean))
+      for (const part of (c.detail || '').split(' · ').filter(Boolean)) {
+        if (part.endsWith('區') || ['香港島', '九龍', '新界'].includes(part)) parts.add(part)
+      }
+      dup.detail = [...parts].join(' · ') || undefined
+      continue
+    }
+    kept.push({ ...c })
+    if (kept.length >= 6) break
+  }
+  return kept.map(({ name, detail, lat, lng }) => ({ name, detail, lat, lng }))
+}
+
+/** 由 Nominatim address 組區分資訊：地區 · 行政區 · 區域（唔要「香港, 中国」尾巴） */
+function nominatimDetail(d: any, primary: string): string | undefined {
+  const addr = d.address || {}
+  const displayParts = String(d.display_name || '')
+    .split(',')
+    .map((s: string) => s.trim())
+    .filter(Boolean)
+  const districtRaw =
+    displayParts.find((p: string) => p.endsWith('區')) ||
+    [addr.borough, addr.suburb, addr.county].find((p?: string) => p?.endsWith('區'))
+  // OSM 入面中西區有時寫舊名「中區」
+  const district = districtRaw === '中區' ? '中西區' : districtRaw
+  const region = displayParts.find((p: string) => ['香港島', '九龍', '新界'].includes(p))
+  const area = [addr.quarter, addr.suburb, addr.neighbourhood, addr.town, addr.village].find(
+    (p?: string) => p && p !== primary && !p.endsWith('區') && p !== '香港'
+  )
+  const parts: string[] = []
+  for (const p of [area, district, region]) {
+    if (p && p !== primary && !parts.includes(p)) parts.push(p)
+  }
+  // 地標類加埋街道，方便分辨（例如香港科學館 · 加連威老道）
+  if (addr.road && ['museum', 'attraction', 'arts_centre'].includes(d.type)) {
+    if (!parts.includes(addr.road)) parts.push(addr.road)
+  }
+  return parts.join(' · ') || undefined
+}
+
+async function geocodeNominatim(query: string, aliasBoost: boolean): Promise<GeoCandidate[]> {
   const params = new URLSearchParams({
-    q: `${q}, 香港`,
+    q: `${query}, 香港`,
     format: 'jsonv2',
-    limit: '5',
+    limit: '10',
+    dedupe: '1',
+    addressdetails: '1',
     viewbox: '113.83,22.56,114.45,22.15', // 香港範圍 (left,top,right,bottom)
     bounded: '1',
     'accept-language': 'zh-HK,zh-TW,zh,en',
   })
-  try {
-    const res = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, {
-      headers: { Accept: 'application/json' },
+  const res = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, {
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) throw new Error(`Nominatim HTTP ${res.status}`)
+  const data = (await res.json()) as any[]
+  const candidates: GeoCandidate[] = []
+  for (const d of data || []) {
+    const lat = parseFloat(d.lat)
+    const lng = parseFloat(d.lon)
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue
+    if (GEO_EXCLUDED_TYPES.has(d.type)) continue
+    if (d.type === 'administrative' && !query.endsWith('區')) continue
+    const primary = String(d.display_name || query).split(',')[0].trim() || query
+    // 別名搜尋只收全名啱啱好嗰個地標，唔好出埋工場貨倉之類
+    if (aliasBoost && normalizePlaceName(primary) !== normalizePlaceName(query)) continue
+    candidates.push({
+      name: primary,
+      detail: nominatimDetail(d, primary),
+      lat,
+      lng,
+      score: scoreCandidate(primary, query, d.type || '', Number(d.importance) || 0, aliasBoost),
     })
-    if (!res.ok) throw new Error(`Nominatim HTTP ${res.status}`)
-    const data = (await res.json()) as any[]
-    const places = (data || [])
-      .map((d) => ({
-        name: String(d.display_name || q),
-        lat: parseFloat(d.lat),
-        lng: parseFloat(d.lon),
-      }))
-      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng))
-    if (places.length) return places
-  } catch {
-    // Nominatim 有時會擋請求（403），跌落 Photon 後備
   }
-  return geocodePhoton(q)
+  return candidates
 }
 
 /** Photon (Komoot) 後備地理編碼，同樣係 OpenStreetMap 數據、免費唔使 key */
-async function geocodePhoton(query: string): Promise<GeoPlace[]> {
+async function geocodePhoton(query: string, aliasBoost: boolean): Promise<GeoCandidate[]> {
   const params = new URLSearchParams({
     q: query,
-    limit: '5',
+    limit: '10',
     bbox: '113.83,22.15,114.45,22.56',
   })
   const res = await fetch(`https://photon.komoot.io/api/?${params}`, {
@@ -77,19 +218,62 @@ async function geocodePhoton(query: string): Promise<GeoPlace[]> {
   })
   if (!res.ok) throw new Error(`Photon HTTP ${res.status}`)
   const data = (await res.json()) as any
-  const seen = new Set<string>()
-  const places: GeoPlace[] = []
-  for (const f of data?.features || []) {
+  const candidates: GeoCandidate[] = []
+  ;(data?.features || []).forEach((f: any, i: number) => {
     const [lng, lat] = f.geometry?.coordinates || []
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return
     const p = f.properties || {}
-    const name = [p.name, p.street, p.district, p.state].filter(Boolean).join(', ') || query
-    const dedupe = `${name}|${lat.toFixed(3)}|${lng.toFixed(3)}`
-    if (seen.has(dedupe)) continue
-    seen.add(dedupe)
-    places.push({ name, lat, lng })
+    const type = p.osm_value || p.type || ''
+    if (GEO_EXCLUDED_TYPES.has(type)) return
+    if ((type === 'administrative' || p.osm_key === 'boundary') && !query.endsWith('區')) return
+    if (p.type === 'street' && !/[路街道徑]/.test(query)) return
+    const primary = cleanBilingual(p.name) || query
+    if (aliasBoost && normalizePlaceName(primary) !== normalizePlaceName(query)) return
+    const districtRaw = cleanBilingual(p.district)
+    const district = districtRaw === '中區' ? '中西區' : districtRaw
+    const locality = cleanBilingual(p.locality)
+    const detailParts: string[] = []
+    for (const part of [locality, district]) {
+      if (part && part !== primary && !detailParts.includes(part)) detailParts.push(part)
+    }
+    const street = cleanBilingual(p.street)
+    if (street && ['museum', 'attraction', 'arts_centre'].includes(type) && !detailParts.includes(street)) {
+      detailParts.push(street)
+    }
+    // Photon 冇 importance，用結果次序做弱排序
+    const score = scoreCandidate(primary, query, type, 0, aliasBoost) + Math.max(0, 10 - i)
+    candidates.push({ name: primary, detail: detailParts.join(' · ') || undefined, lat, lng, score })
+  })
+  return candidates
+}
+
+/**
+ * 地理編碼：限定香港範圍、繁中結果優先。
+ * 知名地標簡稱會加搜全名並排頭位；結果去重、過濾海灣等怪結果，
+ * 並附地區／行政區俾用家分辨。
+ */
+export async function geocodePlace(query: string): Promise<GeoPlace[]> {
+  const q = query.trim()
+  if (!q) return []
+  const alias = LANDMARK_ALIASES[q.replace(/\s/g, '')]
+  const searches = alias
+    ? [
+        { query: alias, aliasBoost: true },
+        { query: q, aliasBoost: false },
+      ]
+    : [{ query: q, aliasBoost: false }]
+  for (const engine of [geocodeNominatim, geocodePhoton]) {
+    const candidates: GeoCandidate[] = []
+    for (const s of searches) {
+      try {
+        candidates.push(...(await engine(s.query, s.aliasBoost)))
+      } catch {
+        // 單一搜尋失敗唔好拖垮成個查詢；Nominatim 有時會擋請求（403），跌落 Photon
+      }
+    }
+    if (candidates.length) return rankGeoCandidates(candidates)
   }
-  return places
+  return []
 }
 
 export interface NearStop extends BusStop {
@@ -123,6 +307,36 @@ export function nearestStops(
     if (deduped.length >= count) break
   }
   return deduped
+}
+
+export interface NearestStopsResult {
+  stops: NearStop[]
+  /** 實際用嘅搜尋半徑（米） */
+  radius: number
+  /** 全域最近站（就算超出 5 公里都俾返，方便顯示距離） */
+  nearest: NearStop | null
+}
+
+/**
+ * 最近站搜尋：半徑逐步擴大（800 米 → 5 公里），
+ * 直到搵夠 count 個唔同名站為止，唔好硬性 2 公里就話冇站。
+ */
+export function nearestStopsExpanding(
+  stops: BusStop[],
+  lat: number,
+  lng: number,
+  count = 5
+): NearestStopsResult {
+  const radii = [800, 1500, 2000, 3500, 5000]
+  let result: NearStop[] = []
+  let radius = radii[radii.length - 1]
+  for (const r of radii) {
+    radius = r
+    result = nearestStops(stops, lat, lng, count, r, true)
+    if (result.length >= count) break
+  }
+  const nearest = result[0] || nearestStops(stops, lat, lng, 1, Infinity, true)[0] || null
+  return { stops: result, radius, nearest }
 }
 
 // ---------- 九巴網絡索引 ----------
@@ -332,6 +546,7 @@ function findDirect(
   const seen = new Set<string>()
   for (const origin of originStops) {
     for (const { key, idx } of net.stopRoutes.get(origin.id) || []) {
+      if (!routeUsableNow(net.routeInfo.get(key)!.route)) continue
       const arr = net.routeStops.get(key)!
       for (let j = idx + 1; j < arr.length; j++) {
         if (!destStopIds.has(arr[j])) continue
@@ -446,6 +661,7 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
       options.sort((a, b) => a.alightIdx - b.alightIdx)
     interface TransferHit {
       score: number
+      totalMin: number
       legs: Leg[]
       summary_tc: string
       summary_en: string
@@ -456,6 +672,7 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
     const originDistToDest = haversine(originLat, originLng, destLat, destLng)
     for (const origin of originStops.slice(0, 4)) {
       for (const { key: keyA, idx: boardIdx } of net.stopRoutes.get(origin.id) || []) {
+        if (!routeUsableNow(net.routeInfo.get(keyA)!.route)) continue
         const arrA = net.routeStops.get(keyA)!
         // 沿 A 線逐站睇有冇 B 線去目的地
         for (let i = boardIdx + 1; i < arrA.length; i++) {
@@ -485,6 +702,7 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
           for (const cand of candidates) {
             for (const { key: keyB, idx: boardB } of net.stopRoutes.get(cand.stopId) || []) {
               if (keyB === keyA) continue
+              if (!routeUsableNow(net.routeInfo.get(keyB)!.route)) continue
               const destOptions = destRouteBoarding.get(keyB)
               const destInfo = destOptions?.find((o) => boardB < o.alightIdx)
               if (!destInfo) continue
@@ -525,6 +743,7 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
               const total = legs.reduce((a, l) => a + l.minutes, 0) + 3 // 轉車緩衝
               transferHits.push({
                 score: total,
+                totalMin: total,
                 legs,
                 summary_tc: `${infoA.route} 轉 ${infoB.route}`,
                 summary_en: `${infoA.route} → ${infoB.route}`,
@@ -547,7 +766,7 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
         id: hit.id,
         kind: 'transfer',
         legs: hit.legs,
-        totalMin: hit.score,
+        totalMin: hit.totalMin,
         transfers: 1,
         summary_tc: hit.summary_tc,
         summary_en: hit.summary_en,
@@ -560,14 +779,11 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
   const mtrJourney = planMtrCombo(input, net, originStops, destIds, destById, startWalk, finishWalk)
   if (mtrJourney) journeys.push(mtrJourney)
 
-  // 排序：直達優先，其餘按總時間；同類去重
+  // 排序：以總時間為主，直達只當快 5 分鐘咁計（唔好俾慢好多嘅直達霸頭位）
   const reasonable = journeys.filter((j) => j.totalMin <= 150)
+  const rank = (j: Journey) => j.totalMin - (j.kind === 'direct' ? 5 : 0)
   return (reasonable.length ? reasonable : journeys)
-    .sort((a, b) => {
-      const ad = a.kind === 'direct' ? 0 : 1
-      const bd = b.kind === 'direct' ? 0 : 1
-      return ad - bd || a.totalMin - b.totalMin
-    })
+    .sort((a, b) => rank(a) - rank(b))
     .slice(0, 8)
 }
 
