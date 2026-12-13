@@ -20,6 +20,12 @@ const BUS_MIN_PER_STOP = 2.2
 const MTR_MIN_PER_STOP = 2.5
 const MTR_INTERCHANGE_MIN = 4
 const AVG_WAIT_MIN = 5
+/** 轉車點容許比起點離目的地遠嘅上限（米）：超過即係第一程反方向走，唔出呢啲組合 */
+const MAX_BACKTRACK_M = 200
+
+/** 由 fromDist 去到 toDist 算唔算朝目標走（起點本身已好近目標時唔套用） */
+const progressOk = (fromDist: number, toDist: number) =>
+  fromDist < 1000 || toDist <= fromDist + MAX_BACKTRACK_M
 
 export interface GeoPlace {
   name: string
@@ -253,6 +259,24 @@ const walkLeg = (
   minutes: Math.max(1, Math.round(meters / WALK_M_PER_MIN)),
 })
 
+/** 沿站序計行車距離（直線段總和，米） */
+function routeMeters(
+  net: Network,
+  key: string,
+  boardIdx: number,
+  alightIdx: number,
+  stopMap: Map<string, BusStop>
+): number {
+  const arr = net.routeStops.get(key)!
+  let meters = 0
+  for (let i = boardIdx; i < alightIdx; i++) {
+    const a = stopMap.get(arr[i])
+    const b = stopMap.get(arr[i + 1])
+    if (a && b) meters += haversine(a.lat, a.lng, b.lat, b.lng)
+  }
+  return meters
+}
+
 function busLeg(
   net: Network,
   key: string,
@@ -266,15 +290,10 @@ function busLeg(
   const alight = stopMap.get(stopsArr[alightIdx])
   const stops = alightIdx - boardIdx
   // 車程估算：站數同實際距離取較大者（高速長途段唔可以淨計站數）
-  let routeMeters = 0
-  for (let i = boardIdx; i < alightIdx; i++) {
-    const a = stopMap.get(stopsArr[i])
-    const b = stopMap.get(stopsArr[i + 1])
-    if (a && b) routeMeters += haversine(a.lat, a.lng, b.lat, b.lng)
-  }
+  const rideMeters = routeMeters(net, key, boardIdx, alightIdx, stopMap)
   const rideMin = Math.max(
     stops * BUS_MIN_PER_STOP,
-    (routeMeters * 1.25) / 1000 / 32 * 60 // 路面距離約直線 1.25 倍，混合市區/公路平均 32 km/h
+    (rideMeters * 1.25) / 1000 / 32 * 60 // 路面距離約直線 1.25 倍，混合市區/公路平均 32 km/h
   )
   return {
     kind: 'bus',
@@ -306,7 +325,8 @@ function findDirect(
   net: Network,
   originStops: NearStop[],
   destStopIds: Set<string>,
-  stopMap: Map<string, BusStop>
+  stopMap: Map<string, BusStop>,
+  target?: { lat: number; lng: number }
 ): DirectHit[] {
   const hits: DirectHit[] = []
   const seen = new Set<string>()
@@ -320,6 +340,15 @@ function findDirect(
         seen.add(dedupe)
         const alightStop = stopMap.get(arr[j])
         if (!alightStop) break
+        // 方向合理性：落車點要比上車點更接近目標，唔好坐反方向兜圈
+        if (
+          target &&
+          !progressOk(
+            haversine(origin.lat, origin.lng, target.lat, target.lng),
+            haversine(alightStop.lat, alightStop.lng, target.lat, target.lng)
+          )
+        )
+          break
         hits.push({
           key,
           boardIdx: idx,
@@ -380,7 +409,7 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
     walkLeg('你嘅位置', 'Your location', board.name_tc, board.name_en, board.distance)
 
   // ---- 1) 巴士直達 ----
-  const direct = findDirect(net, originStops, destIds, stopMap)
+  const direct = findDirect(net, originStops, destIds, stopMap, { lat: destLat, lng: destLng })
   const directRoutes = new Set<string>()
   for (const hit of direct) {
     const info = net.routeInfo.get(hit.key)!
@@ -404,14 +433,17 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
   // ---- 2) 巴士一次轉車（同站或步行 ≤300 米轉乘）----
   if (journeys.length < 6) {
     // 終點路線：邊啲路線去到目的地站、喺邊度上車
-    const destRouteBoarding = new Map<string, { idx: number; alightIdx: number; alight: BusStop }>()
+    // 每條去到目的地嘅路線保留晒所有可落車站（唔同月台），
+    // 之後按上車位置揀第一個喺上車站之後嘅落車站，避免用錯站序判斷方向
+    const destRouteBoarding = new Map<string, { alightIdx: number; alight: BusStop }[]>()
     for (const dest of destCandidates) {
       for (const { key, idx: alightIdx } of net.stopRoutes.get(dest.id) || []) {
-        if (!destRouteBoarding.has(key)) {
-          destRouteBoarding.set(key, { idx: alightIdx, alightIdx, alight: dest })
-        }
+        if (!destRouteBoarding.has(key)) destRouteBoarding.set(key, [])
+        destRouteBoarding.get(key)!.push({ alightIdx, alight: dest })
       }
     }
+    for (const options of destRouteBoarding.values())
+      options.sort((a, b) => a.alightIdx - b.alightIdx)
     interface TransferHit {
       score: number
       legs: Leg[]
@@ -421,12 +453,25 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
     }
     const transferHits: TransferHit[] = []
     const seenPair = new Set<string>()
+    const originDistToDest = haversine(originLat, originLng, destLat, destLng)
     for (const origin of originStops.slice(0, 4)) {
       for (const { key: keyA, idx: boardIdx } of net.stopRoutes.get(origin.id) || []) {
         const arrA = net.routeStops.get(keyA)!
         // 沿 A 線逐站睇有冇 B 線去目的地
         for (let i = boardIdx + 1; i < arrA.length; i++) {
           const interchangeId = arrA[i]
+          // 方向合理性：轉車點必須比起點更接近目的地（容許少少兜），
+          // 否則第一程係反方向走（例如去港島先坐往上水方向嘅車），唔出呢啲組合。
+          // 唔 break：同一路線之後可能兜返向目的地，逐站繼續睇。
+          const interchangeStop0 = stopMap.get(interchangeId)
+          if (
+            interchangeStop0 &&
+            !progressOk(
+              originDistToDest,
+              haversine(interchangeStop0.lat, interchangeStop0.lng, destLat, destLng)
+            )
+          )
+            continue
           const candidates: { stopId: string; walkMeters: number }[] = [
             { stopId: interchangeId, walkMeters: 0 },
           ]
@@ -440,8 +485,25 @@ export async function planJourneys(input: PlanInput): Promise<Journey[]> {
           for (const cand of candidates) {
             for (const { key: keyB, idx: boardB } of net.stopRoutes.get(cand.stopId) || []) {
               if (keyB === keyA) continue
-              const destInfo = destRouteBoarding.get(keyB)
-              if (!destInfo || boardB >= destInfo.alightIdx) continue
+              const destOptions = destRouteBoarding.get(keyB)
+              const destInfo = destOptions?.find((o) => boardB < o.alightIdx)
+              if (!destInfo) continue
+              // 步行轉乘後嘅上車站同樣要朝目的地走
+              const boardBStop = stopMap.get(cand.stopId)
+              if (
+                boardBStop &&
+                !progressOk(
+                  originDistToDest,
+                  haversine(boardBStop.lat, boardBStop.lng, destLat, destLng)
+                )
+              )
+                continue
+              // 繞路比例：兩程行車距離唔可以遠超起終點直線距離
+              const rideTotal =
+                routeMeters(net, keyA, boardIdx, i, stopMap) +
+                routeMeters(net, keyB, boardB, destInfo.alightIdx, stopMap)
+              if (rideTotal > Math.max(originDistToDest * 2.2, originDistToDest + 3000))
+                continue
               const infoA = net.routeInfo.get(keyA)!
               const infoB = net.routeInfo.get(keyB)!
               if (infoA.route === infoB.route) continue
@@ -654,7 +716,7 @@ function planMtrCombo(
     )
   } else {
     const nearFromMtr = nearestStops(input.allStops, fromMtr.lat, fromMtr.lng, 6, 600)
-    const hits = findDirect(net, originStops, new Set(nearFromMtr.map((s) => s.id)), input.stopMap)
+    const hits = findDirect(net, originStops, new Set(nearFromMtr.map((s) => s.id)), input.stopMap, fromMtr)
     if (!hits.length) return null
     const hit = hits[0]
     legs.push(startWalk(hit.boardStop))
@@ -689,7 +751,7 @@ function planMtrCombo(
     )
   } else {
     const nearToMtr = nearestStops(input.allStops, toMtr.lat, toMtr.lng, 6, 600)
-    const hits = findDirect(net, nearToMtr, destIds, input.stopMap)
+    const hits = findDirect(net, nearToMtr, destIds, input.stopMap, { lat: input.destLat, lng: input.destLng })
     if (!hits.length) return null
     const hit = hits[0]
     const walkMeters = haversine(toMtr.lat, toMtr.lng, hit.boardStop.lat, hit.boardStop.lng)
