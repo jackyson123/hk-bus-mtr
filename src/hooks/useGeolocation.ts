@@ -5,6 +5,8 @@ interface GeoState {
   lng: number | null
   error: string | null
   loading: boolean
+  /** 上次成功定位時間（ms），俾用家判斷座標新唔新鮮 */
+  updatedAt: number | null
 }
 
 export function useGeolocation(auto = false) {
@@ -13,6 +15,7 @@ export function useGeolocation(auto = false) {
     lng: null,
     error: null,
     loading: false,
+    updatedAt: null,
   })
 
   const request = useCallback(() => {
@@ -28,6 +31,7 @@ export function useGeolocation(auto = false) {
           lng: pos.coords.longitude,
           error: null,
           loading: false,
+          updatedAt: Date.now(),
         })
       },
       (err) => {
