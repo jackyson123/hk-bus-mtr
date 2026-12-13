@@ -425,6 +425,18 @@ export default function PlannerPanel({
                       ? `轉車 ${journey.transfers} 次`
                       : `${journey.transfers} transfer(s)`}
                 </span>
+                {(() => {
+                  const busLegs = journey.legs.filter((l) => l.kind === 'bus')
+                  const total =
+                    busLegs.length > 0 && busLegs.every((l) => l.fare != null)
+                      ? busLegs.reduce((a, l) => a + (l.fare || 0), 0)
+                      : null
+                  return total != null ? (
+                    <span className="rounded-full bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900">
+                      {tc ? `巴士車費 $${total.toFixed(1)}` : `Bus fare $${total.toFixed(1)}`}
+                    </span>
+                  ) : null
+                })()}
                 {etaByLeg[journey.id] && (
                   <span className="ml-auto rounded-full bg-stone-100 px-2.5 py-1 text-xs font-semibold text-stone-700">
                     {etaByLeg[journey.id]}
@@ -452,8 +464,8 @@ export default function PlannerPanel({
                             ? `步行 ${fmtDist(leg.meters || 0)}（直線距離）· 約 ${leg.minutes} 分鐘`
                             : `Walk ${fmtDist(leg.meters || 0)} (straight line) · ~${leg.minutes} min`
                           : tc
-                            ? `坐 ${leg.stops} 站 · 約 ${leg.minutes} 分鐘（含等車）`
-                            : `${leg.stops} stops · ~${leg.minutes} min (incl. waiting)`}
+                            ? `坐 ${leg.stops} 站 · 約 ${leg.minutes} 分鐘（含等車）${leg.fare != null ? ` · 車費 $${leg.fare.toFixed(1)}` : ''}`
+                            : `${leg.stops} stops · ~${leg.minutes} min (incl. waiting)${leg.fare != null ? ` · fare $${leg.fare.toFixed(1)}` : ''}`}
                       </span>
                     </span>
                   </li>
@@ -463,8 +475,8 @@ export default function PlannerPanel({
           ))}
           <p className="px-1 text-xs leading-relaxed text-stone-400">
             {tc
-              ? '時間係估算：步行按直線距離、巴士按站數、港鐵按站數加轉線時間，實際以路面／班次為準。規劃以九巴網絡同港鐵為主，城巴／小巴未納入轉車計算。地點搜尋 © OpenStreetMap contributors。'
-              : 'Times are estimates: walking by straight-line distance, bus/MTR by stop count. Planning covers KMB network + MTR; Citybus/GMB transfers not included. Place search © OpenStreetMap contributors.'}
+              ? '時間係估算：步行按直線距離、巴士按站數、港鐵按站數加轉線時間，實際以路面／班次為準。規劃以九巴網絡同港鐵為主，城巴／小巴未納入轉車計算。車費為成人分段收費（運輸署開放數據），港鐵車費未計。地點搜尋 © OpenStreetMap contributors。'
+              : 'Times are estimates: walking by straight-line distance, bus/MTR by stop count. Planning covers KMB network + MTR; Citybus/GMB transfers not included. Bus fares are adult stage fares (TD open data); MTR fare not included. Place search © OpenStreetMap contributors.'}
           </p>
         </div>
       )}
