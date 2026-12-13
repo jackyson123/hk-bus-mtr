@@ -1,5 +1,5 @@
 import type { BusStop } from '../types'
-import { fetchJson, getKmbRoutes, haversine } from './api'
+import { fetchJson, getKmbRoutes, haversine, loadSectionFares } from './api'
 import { MTR_LINES, MTR_STATIONS, STATION_COORDS, STATION_NAME_MAP } from './mtrData'
 
 /**
@@ -443,6 +443,8 @@ interface Network {
   routeInfo: Map<string, RouteKey>
   /** stopId -> 經過嘅 routeKeyId + seq index */
   stopRoutes: Map<string, { key: string; idx: number }[]>
+  /** 分段收費（TD 開放數據整理）：key 同 routeStops，值按上車站 index */
+  sectionFares: Record<string, number[]>
 }
 
 let networkCache: Network | null = null
@@ -454,9 +456,10 @@ export async function loadKmbNetwork(): Promise<Network> {
   if (networkCache) return networkCache
   if (networkPromise) return networkPromise
   networkPromise = (async () => {
-    const [routeStopData, routes] = await Promise.all([
+    const [routeStopData, routes, sectionFares] = await Promise.all([
       fetchJson<{ data: any[] }>(`${KMB_BASE}/route-stop/`),
       getKmbRoutes().catch(() => []),
+      loadSectionFares().catch(() => ({} as Record<string, number[]>)),
     ])
     const destMap = new Map<string, { dest_tc: string; dest_en: string }>()
     for (const r of routes) {
@@ -495,7 +498,7 @@ export async function loadKmbNetwork(): Promise<Network> {
         stopRoutes.get(stopId)!.push({ key: id, idx })
       })
     }
-    networkCache = { routeStops, routeInfo, stopRoutes }
+    networkCache = { routeStops, routeInfo, stopRoutes, sectionFares }
     return networkCache
   })()
   try {
@@ -525,6 +528,8 @@ export interface Leg {
   minutes: number
   // 實時到站查詢用（bus）
   boardStopId?: string
+  /** bus 分段收費（由此站上車，成人）；冇數據就 undefined，唔估 */
+  fare?: number
   route?: string
   serviceType?: string
   // 實時班次查詢用（mtr）
@@ -609,6 +614,7 @@ function busLeg(
     stops,
     minutes: Math.round(AVG_WAIT_MIN + rideMin),
     boardStopId: stopsArr[boardIdx],
+    fare: net.sectionFares[`KMB|${info.route}|${info.bound}|${info.serviceType}`]?.[boardIdx],
     route: info.route,
     serviceType: info.serviceType,
   }
