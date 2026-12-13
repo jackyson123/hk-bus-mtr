@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import type { BusStop, Lang } from '../types'
 import {
   geocodePlace,
-  nearestStops,
+  nearestStopsExpanding,
   planJourneys,
   type GeoPlace,
   type Journey,
@@ -53,10 +53,11 @@ export default function PlannerPanel({
   const [etaByLeg, setEtaByLeg] = useState<Record<string, string>>({})
   const [error, setError] = useState<string | null>(null)
 
-  const destStops: NearStop[] = useMemo(() => {
-    if (!dest || !allKmbStops.length) return []
-    return nearestStops(allKmbStops, dest.lat, dest.lng, 5, 2000, true)
+  const destStopSearch = useMemo(() => {
+    if (!dest || !allKmbStops.length) return null
+    return nearestStopsExpanding(allKmbStops, dest.lat, dest.lng, 5)
   }, [dest, allKmbStops])
+  const destStops: NearStop[] = destStopSearch?.stops || []
 
   const selectedStop = destStops.find((s) => s.id === selectedStopId) || destStops[0] || null
 
@@ -68,7 +69,7 @@ export default function PlannerPanel({
 
   const originNearest = useMemo(() => {
     if (!originCoord || !allKmbStops.length) return []
-    return nearestStops(allKmbStops, originCoord.lat, originCoord.lng, 3, 1000)
+    return nearestStopsExpanding(allKmbStops, originCoord.lat, originCoord.lng, 3).stops
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [originCoord?.lat, originCoord?.lng, allKmbStops])
 
@@ -110,7 +111,7 @@ export default function PlannerPanel({
       const results = await geocodePlace(originQuery)
       if (results.length) {
         setOriginPlace(results[0])
-        showToast(tc ? `起點：${results[0].name.split(',')[0]}` : `Origin: ${results[0].name.split(',')[0]}`)
+        showToast(tc ? `起點：${results[0].name}` : `Origin: ${results[0].name}`)
       } else {
         setError(tc ? '搵唔到起點地方' : 'Origin place not found')
       }
@@ -136,7 +137,7 @@ export default function PlannerPanel({
         originLng: originCoord.lng,
         destLat: dest.lat,
         destLng: dest.lng,
-        destName: dest.name.split(',')[0],
+        destName: dest.name,
         destStop: selectedStop,
         destStops,
         allStops: allKmbStops,
@@ -261,7 +262,7 @@ export default function PlannerPanel({
           {originPlace ? (
             <p className="mt-1.5 text-xs text-stone-500">
               {tc ? '起點：' : 'Origin: '}
-              {originPlace.name.split(',').slice(0, 2).join(',')}
+              {originPlace.name}{originPlace.detail ? `（${originPlace.detail}）` : ''}
             </p>
           ) : lat != null ? (
             <p className="mt-1.5 text-xs text-emerald-700">
@@ -308,7 +309,8 @@ export default function PlannerPanel({
                   onClick={() => pickDest(p)}
                   className="block w-full px-3 py-2.5 text-left text-sm hover:bg-stone-50"
                 >
-                  {p.name}
+                  <span className="font-medium">{p.name}</span>
+                  {p.detail && <span className="block text-xs text-stone-500">{p.detail}</span>}
                 </button>
               ))}
             </div>
@@ -320,16 +322,36 @@ export default function PlannerPanel({
           <div className="mt-4">
             <p className="text-xs font-semibold text-stone-600">
               {tc ? '目的地：' : 'Destination: '}
-              <span className="text-stone-900">{dest.name.split(',').slice(0, 2).join(',')}</span>
+              <span className="text-stone-900">{dest.name}{dest.detail ? `（${dest.detail}）` : ''}</span>
             </p>
             <p className="mt-2 text-xs font-semibold text-stone-600">
               {tc ? '最近目的地嘅巴士站（揀一個落車）' : 'Nearest bus stops to destination (pick one)'}
             </p>
-            {destStops.length === 0 ? (
+            {stopsLoading || !allKmbStops.length ? (
+              <p className="mt-1.5 text-sm text-stone-500">
+                {stopsLoading
+                  ? tc
+                    ? '巴士站數據載入中…'
+                    : 'Loading bus stop data…'
+                  : tc
+                    ? '巴士站數據未載入到，請重新整理再試'
+                    : 'Bus stop data not loaded, please refresh'}
+              </p>
+            ) : destStops.length === 0 ? (
               <p className="mt-1.5 text-sm text-red-600">
-                {tc ? '目的地 2 公里內冇九巴站' : 'No KMB stop within 2 km of destination'}
+                {tc
+                  ? `目的地 5 公里內冇九巴站${destStopSearch?.nearest ? `，最近嘅站係${destStopSearch.nearest.name_tc}（${fmtDist(destStopSearch.nearest.distance)}）` : ''}`
+                  : `No KMB stop within 5 km of destination${destStopSearch?.nearest ? `, nearest is ${destStopSearch.nearest.name_en} (${fmtDist(destStopSearch.nearest.distance)})` : ''}`}
               </p>
             ) : (
+              <>
+              {destStopSearch && destStopSearch.radius > 2000 && (
+                <p className="mt-1.5 text-xs text-stone-500">
+                  {tc
+                    ? `附近站較疏，已擴大搜尋至 ${fmtDist(destStopSearch.radius)}，最近站距離 ${fmtDist(destStops[0].distance)}`
+                    : `Stops are sparse nearby; search expanded to ${fmtDist(destStopSearch.radius)}, nearest stop ${fmtDist(destStops[0].distance)} away`}
+                </p>
+              )}
               <div className="mt-1.5 space-y-1.5">
                 {destStops.map((s) => {
                   const active = selectedStop?.id === s.id
@@ -353,6 +375,7 @@ export default function PlannerPanel({
                   )
                 })}
               </div>
+              </>
             )}
             <button
               onClick={() => void plan()}
