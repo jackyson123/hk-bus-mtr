@@ -91,6 +91,84 @@ const GEO_TYPE_BONUS: Record<string, number> = {
 
 const normalizePlaceName = (s: string) => s.replace(/[\s,，·・]/g, '').toLowerCase()
 
+/**
+ * 大學校園範圍（中心座標 + 半徑，米）：校園入面嘅建築物名稱往往好籠統
+ * （例如馬料水「科學館」係中文大學嘅，唔係尖沙咀香港科學館，亦唔係科學園），
+ * 地址又未必有校名，所以按座標判斷，加校名做前綴俾用家分辨。
+ * 半徑取保守值，只套用喺建築物類結果，車站／地區／街道唔加。
+ */
+const UNIVERSITY_CAMPUSES: { short: string; aliases: string[]; lat: number; lng: number; radius: number }[] = [
+  { short: '中文大學', aliases: ['香港中文大學', '中文大學'], lat: 22.4196, lng: 114.2068, radius: 850 },
+  { short: '香港大學', aliases: ['香港大學', '港大'], lat: 22.2839, lng: 114.1378, radius: 650 },
+  { short: '科大', aliases: ['香港科技大學', '科技大學', '科大'], lat: 22.3364, lng: 114.2655, radius: 750 },
+  { short: '理大', aliases: ['香港理工大學', '理工大學', '理大'], lat: 22.3043, lng: 114.1798, radius: 450 },
+  { short: '城大', aliases: ['香港城市大學', '城市大學', '城大'], lat: 22.3369, lng: 114.1727, radius: 450 },
+  { short: '浸大', aliases: ['香港浸會大學', '浸會大學', '浸大'], lat: 22.3383, lng: 114.1819, radius: 450 },
+  { short: '嶺南大學', aliases: ['嶺南大學'], lat: 22.4119, lng: 113.9819, radius: 500 },
+  { short: '教大', aliases: ['香港教育大學', '教育大學', '教大'], lat: 22.4725, lng: 114.1938, radius: 600 },
+  { short: '都大', aliases: ['香港都會大學', '都會大學', '都大'], lat: 22.3165, lng: 114.1809, radius: 400 },
+  { short: '樹仁大學', aliases: ['香港樹仁大學', '樹仁大學'], lat: 22.2868, lng: 114.1968, radius: 400 },
+  { short: '恒生大學', aliases: ['香港恒生大學', '恒生大學'], lat: 22.3816, lng: 114.2099, radius: 450 },
+]
+
+/** 只有建築物／機構類結果先加校名前綴，車站、地區、街道、商場唔加 */
+const CAMPUS_PREFIX_TYPES = new Set([
+  'university',
+  'college',
+  'school',
+  'library',
+  'building',
+  'yes',
+  'civic',
+  'dormitory',
+  'public_building',
+  'hospital',
+  'research_institute',
+  'laboratory',
+])
+
+/** 全名轉常用簡稱（同校園表一致），例如香港中文大學 → 中文大學 */
+const INSTITUTION_SHORT: Record<string, string> = {
+  香港中文大學: '中文大學',
+  香港科技大學: '科大',
+  香港理工大學: '理大',
+  香港城市大學: '城大',
+  香港浸會大學: '浸大',
+  香港教育大學: '教大',
+  香港都會大學: '都大',
+  香港樹仁大學: '樹仁大學',
+  香港恒生大學: '恒生大學',
+}
+
+/**
+ * 幫校園內／地址含機構名嘅結果主名加校名前綴，
+ * 例如「科學館」（馬料水）→「中文大學科學館」、「大學圖書館」→「中文大學圖書館」。
+ * 名入面已經有校名就唔重複加。
+ */
+function withInstitutionPrefix(
+  primary: string,
+  lat: number,
+  lng: number,
+  type: string,
+  institutionHint?: string
+): string {
+  if (!CAMPUS_PREFIX_TYPES.has(type)) return primary
+  let prefix = ''
+  const hint = institutionHint?.trim()
+  if (hint && hint !== primary && /(大學|學院)/.test(hint)) {
+    prefix = INSTITUTION_SHORT[hint] || hint
+  } else {
+    const campus = UNIVERSITY_CAMPUSES.find((c) => haversine(lat, lng, c.lat, c.lng) <= c.radius)
+    if (campus) prefix = campus.short
+  }
+  if (!prefix) return primary
+  const aliases = UNIVERSITY_CAMPUSES.find((c) => c.short === prefix)?.aliases || [prefix]
+  if (aliases.some((a) => primary.includes(a))) return primary
+  // 「大學圖書館」加「中文大學」唔好變「中文大學大學圖書館」
+  const rest = primary.startsWith('大學') && prefix.endsWith('大學') ? primary.slice(2) : primary
+  return `${prefix}${rest}`
+}
+
 /** Photon 名稱係中英並列（「上環 Sheung Wan」），中文名只取中文部分 */
 const cleanBilingual = (s?: string): string => {
   if (!s) return ''
@@ -195,8 +273,17 @@ async function geocodeNominatim(query: string, aliasBoost: boolean): Promise<Geo
     const primary = String(d.display_name || query).split(',')[0].trim() || query
     // 別名搜尋只收全名啱啱好嗰個地標，唔好出埋工場貨倉之類
     if (aliasBoost && normalizePlaceName(primary) !== normalizePlaceName(query)) continue
+    // 地址含大學／學院名就用嚟做前綴（例如「圖書館, 香港中文大學, …」）
+    const addr = d.address || {}
+    const institutionHint =
+      [addr.university, addr.college, addr.school].find((p?: string) => p && p !== primary) ||
+      String(d.display_name || '')
+        .split(',')
+        .map((s: string) => s.trim())
+        .slice(1)
+        .find((p: string) => /(大學|學院)$/.test(p) && p !== primary && p.length <= 12)
     candidates.push({
-      name: primary,
+      name: withInstitutionPrefix(primary, lat, lng, d.type || '', institutionHint),
       detail: nominatimDetail(d, primary),
       lat,
       lng,
@@ -242,7 +329,9 @@ async function geocodePhoton(query: string, aliasBoost: boolean): Promise<GeoCan
     }
     // Photon 冇 importance，用結果次序做弱排序
     const score = scoreCandidate(primary, query, type, 0, aliasBoost) + Math.max(0, 10 - i)
-    candidates.push({ name: primary, detail: detailParts.join(' · ') || undefined, lat, lng, score })
+    // Photon 冇機構欄，靠校園座標加前綴（例如馬料水科學館 → 中文大學科學館）
+    const name = withInstitutionPrefix(primary, lat, lng, type)
+    candidates.push({ name, detail: detailParts.join(' · ') || undefined, lat, lng, score })
   })
   return candidates
 }

@@ -260,3 +260,49 @@ export const STATION_COORDS: Record<string, { lat: number; lng: number }> = {
   YMT: { lat: 22.31307, lng: 114.17066 },
   YUL: { lat: 22.44609, lng: 114.03525 },
 }
+
+/** 轉車站幾條線同距離時，優先日常路線（例如香港站出東涌綫，唔係機場快綫） */
+const LINE_PREFERENCE = ['ISL', 'TWL', 'KTL', 'TML', 'EAL', 'TKL', 'TCL', 'SIL', 'AEL', 'DRL']
+
+function distanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000
+  const toRad = (x: number) => (x * Math.PI) / 180
+  const dLat = toRad(lat2 - lat1)
+  const dLng = toRad(lng2 - lng1)
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2
+  return 2 * R * Math.asin(Math.sqrt(a))
+}
+
+/** 用港鐵站座標搵最近站（連所屬線）；轉車站同距離就按 LINE_PREFERENCE 揀線 */
+export function nearestMtrStation(lat: number, lng: number) {
+  const candidates: {
+    line: string
+    station: string
+    name_tc: string
+    name_en: string
+    dist: number
+  }[] = []
+  for (const [lineCode, list] of Object.entries(MTR_STATIONS)) {
+    for (const s of list) {
+      const c = STATION_COORDS[s.code]
+      if (!c) continue
+      candidates.push({
+        line: lineCode,
+        station: s.code,
+        name_tc: s.name_tc,
+        name_en: s.name_en,
+        dist: distanceMeters(lat, lng, c.lat, c.lng),
+      })
+    }
+  }
+  if (!candidates.length) return null
+  const minDist = Math.min(...candidates.map((c) => c.dist))
+  return candidates
+    .filter((c) => c.dist <= minDist + 50)
+    .sort(
+      (a, b) =>
+        LINE_PREFERENCE.indexOf(a.line) - LINE_PREFERENCE.indexOf(b.line) || a.dist - b.dist
+    )[0]
+}
