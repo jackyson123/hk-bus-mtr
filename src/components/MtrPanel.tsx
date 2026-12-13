@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   MTR_LINES,
   MTR_STATIONS,
   stationDisplayName,
   STATION_COORDS,
+  nearestMtrStation,
 } from '../lib/mtrData'
 import { getMtrSchedule } from '../lib/api'
 import { getMtrShapes, type LatLng } from '../lib/shapes'
@@ -24,6 +25,15 @@ interface Props {
   removeMtrFav: (v: { line: string; station: string }) => void
   showToast: (msg: string) => void
   onOpenFavorites: () => void
+  /** 入分頁時自動定位去最近港鐵站（由收藏跳入時 false，唔覆蓋用家揀嘅站） */
+  autoLocate?: boolean
+  /** App 現有 GPS 狀態（同「去邊度」共用） */
+  lat?: number | null
+  lng?: number | null
+  geoLoading?: boolean
+  geoError?: string | null
+  geoUpdatedAt?: number | null
+  requestGeo?: () => void
 }
 
 function pad2(n: number): string {
@@ -61,6 +71,13 @@ export default function MtrPanel({
   removeMtrFav,
   showToast,
   onOpenFavorites,
+  autoLocate = false,
+  lat = null,
+  lng = null,
+  geoLoading = false,
+  geoError = null,
+  geoUpdatedAt = null,
+  requestGeo,
 }: Props) {
   const [up, setUp] = useState<MtrSchedule[]>([])
   const [down, setDown] = useState<MtrSchedule[]>([])
@@ -71,6 +88,19 @@ export default function MtrPanel({
   const [mapOpen, setMapOpen] = useState(false)
   /** 真實路軌走線（OSM），冇資料就保持站點連線 */
   const [trackPaths, setTrackPaths] = useState<LatLng[][] | null>(null)
+  /** 入分頁自動定位狀態：locating 定位中、done 已跳去最近站、failed 保持原有選擇 */
+  const [autoLocateState, setAutoLocateState] = useState<
+    'idle' | 'locating' | 'done' | 'failed'
+  >('idle')
+  const [autoLocated, setAutoLocated] = useState<{
+    line: string
+    name_tc: string
+    name_en: string
+    dist: number
+  } | null>(null)
+  /** 自動定位只做一次；用家手動揀站後唔再俾 GPS 覆蓋 */
+  const autoLocateDoneRef = useRef(false)
+  const sawGeoLoadingRef = useRef(false)
 
   const stations = MTR_STATIONS[line] || []
   const currentLine = MTR_LINES.find((l) => l.code === line)
@@ -83,20 +113,29 @@ export default function MtrPanel({
       : currentStation.name_en
     : ''
 
+  /** 用家手動揀線／站：取消自動定位，之後 GPS 返嚟都唔覆蓋 */
+  const cancelAutoLocate = useCallback(() => {
+    autoLocateDoneRef.current = true
+    setAutoLocateState('idle')
+    setAutoLocated(null)
+  }, [])
+
   const setLine = useCallback(
     (code: string) => {
+      cancelAutoLocate()
       const list = MTR_STATIONS[code] || []
       const keep = list.some((s) => s.code === station) ? station : list[0]?.code
       if (keep) onSelect(code, keep)
     },
-    [onSelect, station]
+    [onSelect, station, cancelAutoLocate]
   )
 
   const setStation = useCallback(
     (code: string) => {
+      cancelAutoLocate()
       onSelect(line, code)
     },
-    [onSelect, line]
+    [onSelect, line, cancelAutoLocate]
   )
 
   const load = useCallback(async (): Promise<boolean> => {
@@ -157,6 +196,62 @@ export default function MtrPanel({
       onSelect(line, list[0].code)
     }
   }, [line, station, onSelect])
+
+  // 入港鐵分頁自動定位去最近站（面板入 tab 先 mount，所以 mount 即入分頁）。
+  // 座標新鮮（5 分鐘內）直接用，否則重新定位；失敗就保持原有選擇。
+  const applyNearestStation = useCallback(
+    (userLat: number, userLng: number) => {
+      const nearest = nearestMtrStation(userLat, userLng)
+      if (!nearest) {
+        setAutoLocateState('failed')
+        return
+      }
+      autoLocateDoneRef.current = true
+      setAutoLocated({
+        line: nearest.line,
+        name_tc: nearest.name_tc,
+        name_en: nearest.name_en,
+        dist: nearest.dist,
+      })
+      setAutoLocateState('done')
+      onSelect(nearest.line, nearest.station)
+    },
+    [onSelect]
+  )
+
+  useEffect(() => {
+    if (!autoLocate || autoLocateDoneRef.current) return
+    setAutoLocateState('locating')
+    const fresh =
+      lat != null && lng != null && geoUpdatedAt != null && Date.now() - geoUpdatedAt < 5 * 60_000
+    if (fresh) {
+      applyNearestStation(lat, lng)
+    } else {
+      requestGeo?.()
+    }
+    // 只喺入分頁（mount）做一次，之後靠下面 effect 等新座標
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
+    if (geoLoading) sawGeoLoadingRef.current = true
+  }, [geoLoading])
+
+  useEffect(() => {
+    if (!autoLocate || autoLocateDoneRef.current) return
+    if (lat != null && lng != null && geoUpdatedAt != null && Date.now() - geoUpdatedAt < 5 * 60_000) {
+      applyNearestStation(lat, lng)
+    }
+  }, [autoLocate, lat, lng, geoUpdatedAt, applyNearestStation])
+
+  useEffect(() => {
+    // 定位失敗（今次請求真係跑過先算，唔好俾舊 error 誤觸）：保持原有選擇
+    if (!autoLocate || autoLocateDoneRef.current) return
+    if (geoError && !geoLoading && sawGeoLoadingRef.current) {
+      autoLocateDoneRef.current = true
+      setAutoLocateState('failed')
+    }
+  }, [autoLocate, geoError, geoLoading])
 
   const upLabel = useMemo(() => {
     const dests = [...new Set(up.map((t) => t.dest).filter(Boolean))]
@@ -243,6 +338,7 @@ export default function MtrPanel({
   }
 
   const gotoFav = (f: FavMtr) => {
+    cancelAutoLocate()
     onSelect(f.line, f.station)
     showToast(
       lang === 'tc'
@@ -638,6 +734,30 @@ export default function MtrPanel({
       <div data-testid="mtr-body" className="flex min-h-0 flex-1 flex-col xl:contents">
         {/* ─────────── 實時班次 ─────────── */}
         <section data-testid="mtr-board" className="flex min-h-0 flex-col px-3 pt-4 md:overflow-y-auto md:px-0 md:pr-1 md:pt-0">
+        {autoLocateState !== 'idle' && (
+          <p
+            data-testid="mtr-auto-locate-note"
+            className={`mb-3 rounded-xl border px-3 py-2 text-[11px] font-semibold ${
+              autoLocateState === 'done'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : autoLocateState === 'failed'
+                ? 'border-amber-200 bg-amber-50 text-amber-800'
+                : 'border-stone-200 bg-stone-50 text-stone-500'
+            }`}
+          >
+            {autoLocateState === 'locating'
+              ? lang === 'tc'
+                ? '定位緊最近港鐵站…'
+                : 'Locating nearest MTR station…'
+              : autoLocateState === 'done' && autoLocated
+              ? lang === 'tc'
+                ? `已自動定位最近站：${MTR_LINES.find((l) => l.code === autoLocated.line)?.name_tc || ''} · ${autoLocated.name_tc}（約 ${autoLocated.dist >= 1000 ? `${(autoLocated.dist / 1000).toFixed(1)} 公里` : `${Math.round(autoLocated.dist)} 米`}）`
+                : `Nearest station: ${MTR_LINES.find((l) => l.code === autoLocated.line)?.name_en || ''} · ${autoLocated.name_en} (${autoLocated.dist >= 1000 ? `${(autoLocated.dist / 1000).toFixed(1)} km` : `${Math.round(autoLocated.dist)} m`})`
+              : lang === 'tc'
+              ? '定位失敗，顯示原有選擇車站'
+              : 'Location failed — showing your previous station'}
+          </p>
+        )}
         <div className="mb-3 hidden items-center justify-between gap-3 rounded-2xl border border-stone-200/80 bg-white px-4 py-3 shadow-card md:flex">
           <div className="flex min-w-0 items-center gap-3">
             <span
