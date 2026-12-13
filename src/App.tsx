@@ -2295,7 +2295,7 @@ export default function App() {
                                 </span>
                               )}
                               {sectionFares && sectionFares.length > 0 && (
-                                <span className="ml-auto hidden text-[10px] text-stone-500 lg:inline">
+                                <span className="ml-auto text-[10px] text-stone-500">
                                   {lang === 'tc'
                                     ? '站旁 $ = 由此上車分段收費'
                                     : '$ = stage fare from this stop'}
@@ -2351,7 +2351,7 @@ export default function App() {
                                     </button>
 
                                     {boardFare != null ? (
-                                      <span className="hidden self-center justify-self-end rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-bold text-amber-900 lg:inline">
+                                      <span className="self-center justify-self-end rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-bold text-amber-900">
                                         ${boardFare.toFixed(1)}
                                       </span>
                                     ) : (
