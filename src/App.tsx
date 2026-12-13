@@ -60,6 +60,8 @@ export default function App() {
   // 港鐵：目前選中嘅線／站（由 App 持有，方便收藏一鍵跳轉）
   const [mtrLine, setMtrLine] = useState('TCL')
   const [mtrStation, setMtrStation] = useState('HOK')
+  // 入港鐵分頁自動定位最近站；由收藏跳入時關閉，唔覆蓋用家揀嘅站
+  const [mtrAutoLocate, setMtrAutoLocate] = useState(true)
   // 小巴：由收藏跳入嘅目標
   const [gmbTarget, setGmbTarget] = useState<GmbTarget | null>(null)
   // 輕鐵：由收藏跳入嘅目標
@@ -112,8 +114,14 @@ export default function App() {
   // CTB: when showing stop ETA we only get KMB from stop-eta; for CTB we also fetch route-specific if needed
   const [ctbFocusRoute, setCtbFocusRoute] = useState<string | null>(null)
 
-  const { lat, lng, error: geoError, loading: geoLoading, request: requestGeo } =
-    useGeolocation(false)
+  const {
+    lat,
+    lng,
+    error: geoError,
+    loading: geoLoading,
+    updatedAt: geoUpdatedAt,
+    request: requestGeo,
+  } = useGeolocation(false)
 
   const {
     favStops,
@@ -1043,7 +1051,10 @@ export default function App() {
             ).map(([key, label, Icon]) => (
               <button
                 key={key}
-                onClick={() => setTab(key)}
+                onClick={() => {
+                  if (key === 'mtr') setMtrAutoLocate(true)
+                  setTab(key)
+                }}
                 className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition ${
                   tab === key
                     ? 'bg-white text-stone-900 shadow-sm'
@@ -1105,7 +1116,10 @@ export default function App() {
           ).map(([key, label, Icon]) => (
             <button
               key={key}
-              onClick={() => setTab(key)}
+              onClick={() => {
+                  if (key === 'mtr') setMtrAutoLocate(true)
+                  setTab(key)
+                }}
               className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-2 text-sm font-semibold transition ${
                 tab === key
                   ? 'bg-stone-900 text-white shadow-sm'
@@ -1174,6 +1188,13 @@ export default function App() {
               setTab('bus')
               setBusMode('favorites')
             }}
+            autoLocate={mtrAutoLocate}
+            lat={lat}
+            lng={lng}
+            geoLoading={geoLoading}
+            geoError={geoError}
+            geoUpdatedAt={geoUpdatedAt}
+            requestGeo={requestGeo}
           />
         ) : tab === 'gmb' ? (
           <GmbPanel
@@ -1766,6 +1787,7 @@ export default function App() {
                               onClick={() => {
                                 setMtrLine(f.line)
                                 setMtrStation(f.station)
+                                setMtrAutoLocate(false)
                                 setTab('mtr')
                               }}
                               className="flex min-w-0 flex-1 items-center gap-1.5 px-2.5 py-2 text-left"
@@ -2667,6 +2689,7 @@ export default function App() {
                                     onClick={() => {
                                       setMtrLine(f.line)
                                       setMtrStation(f.station)
+                                      setMtrAutoLocate(false)
                                       setTab('mtr')
                                     }}
                                     className="flex w-full items-center gap-2.5 rounded-xl border border-stone-200 bg-white px-3 py-2.5 text-left transition hover:border-stone-300 hover:bg-stone-50"
