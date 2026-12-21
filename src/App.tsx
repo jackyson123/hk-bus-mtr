@@ -1029,8 +1029,8 @@ export default function App() {
               巴
             </div>
             <div className="leading-tight">
-              <h1 className="text-[15px] font-bold tracking-tight md:text-[17px]">
-                hk-bus-mtr
+              <h1 className="whitespace-nowrap text-[14px] font-bold tracking-tight sm:text-[15px] md:text-[17px]">
+                {lang === 'tc' ? '香港巴士港鐵通 · hk-bus-mtr' : 'hk-bus-mtr'}
               </h1>
               <p className="text-[10px] font-medium uppercase tracking-[0.18em] text-stone-500">
                 {lang === 'tc' ? '九巴 · 城巴 · 小巴 · 港鐵 · 輕鐵' : 'KMB · Citybus · GMB · MTR · Light Rail'}
